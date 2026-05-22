@@ -43,7 +43,9 @@ impl WLCOutput {
         self.size = Size::new(width, height);
         let flags = wl_output::Mode::Current;
         for output in &self.outputs {
-            output.mode(flags, self.size.w, self.size.h, 0);
+            // refresh in mHz. Reporting 0 (unknown) makes clients (e.g. CS2)
+            // mis-pace presentation -> "high fps but choppy". Advertise 60 Hz.
+            output.mode(flags, self.size.w, self.size.h, 60_000);
             if output.version() >= 2 {
                 output.done();
             }
@@ -68,7 +70,8 @@ impl GlobalDispatch<WlOutput, ()> for WLCState {
 
         let flags = wl_output::Mode::Current;
         let size = &state.output.size;
-        output.mode(flags, size.w, size.h, 0);
+        // 60 Hz (mHz). 0 = unknown refresh, which makes clients mis-pace frames.
+        output.mode(flags, size.w, size.h, 60_000);
 
         let location = (0, 0);
         let physical = (0, 0);

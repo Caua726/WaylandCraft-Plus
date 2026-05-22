@@ -2,7 +2,7 @@
 
 use crate::egl::{EGLDisplay, EGLHelper};
 use crate::svg::render_svg;
-use crate::utils::get_time;
+use crate::utils::{get_monotonic, get_time};
 use crate::xdg_spec::RawDesktopEntry;
 use crate::{WaylandCraft, wlc_init};
 use jni::{
@@ -16,7 +16,9 @@ use jni::{
 };
 use smithay::{
     backend::allocator::{Buffer, dmabuf::WeakDmabuf},
+    output::{Output, PhysicalProperties, Subpixel},
     reexports::{
+        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{
             Resource,
@@ -36,6 +38,7 @@ use smithay::{
             with_states as with_surface_data, with_surface_tree_upward,
         },
         dmabuf::get_dmabuf,
+        presentation::{PresentationFeedbackCachedState, Refresh},
         shell::xdg::{
             PopupSurface, SurfaceCachedState, ToplevelSurface,
             XdgToplevelSurfaceData,
@@ -45,8 +48,12 @@ use smithay::{
         viewporter::{ViewportCachedState, ensure_viewport_valid},
     },
 };
+use smithay::utils::SERIAL_COUNTER;
+use smithay::xwayland::X11Surface;
 use std::ops::DerefMut;
 use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 #[allow(clippy::vec_box)]
 pub(crate) struct BridgeState {
@@ -55,6 +62,7 @@ pub(crate) struct BridgeState {
     popups: Vec<Box<PopupSurface>>,
     surfaces: Vec<Box<WlSurface>>,
     dmabufs: Vec<Box<WeakDmabuf>>,
+    x11_windows: Vec<Box<X11Surface>>,
 }
 
 impl BridgeState {
@@ -64,6 +72,7 @@ impl BridgeState {
             popups: vec![],
             surfaces: vec![],
             dmabufs: vec![],
+            x11_windows: vec![],
         }
     }
 }
@@ -107,7 +116,13 @@ pub extern "system" fn update<'l>(
     ptr: jlong,
 ) {
     let instance = jptr_to_instance(ptr);
-    instance.update();
+    // Never let a panic in the compositor/xwm abort the whole JVM; log instead.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        instance.update();
+    }));
+    if r.is_err() {
+        crate::xlog("[WLC-XWL] update() PANICKED (caught — MC kept alive)");
+    }
 }
 
 #[unsafe(export_name = "Java_dev_evvie_waylandcraft_bridge_WaylandCraftBridge_\
@@ -133,10 +148,50 @@ pub extern "system" fn sendFrame<'l>(
         jptr_to_wlsurface(handle).expect("sendFrame wlsurface exists");
 
     with_surface_data(&surface, |data| {
-        let mut attr_guard = data.cached_state.get::<SurfaceAttributes>();
-        let attr = attr_guard.deref_mut().current();
-        for c in attr.frame_callbacks.drain(..) {
-            c.done(get_time());
+        {
+            let mut attr_guard = data.cached_state.get::<SurfaceAttributes>();
+            let attr = attr_guard.deref_mut().current();
+            for c in attr.frame_callbacks.drain(..) {
+                c.done(get_time());
+            }
+        }
+
+        // wp_presentation feedback (required by gamescope's wayland backend).
+        let feedbacks = {
+            let mut pf_guard =
+                data.cached_state.get::<PresentationFeedbackCachedState>();
+            std::mem::take(&mut pf_guard.deref_mut().current().callbacks)
+        };
+        if !feedbacks.is_empty() {
+            // Built once and reused; a fresh Output per frame spammed logs and
+            // churned allocations. It has no bound wl_output instances, so
+            // sync_output is skipped (optional) but the presented event fires.
+            static PRESENTATION_OUTPUT: OnceLock<Output> = OnceLock::new();
+            let output = PRESENTATION_OUTPUT.get_or_init(|| {
+                Output::new(
+                    "waylandcraft".into(),
+                    PhysicalProperties {
+                        size: (0, 0).into(),
+                        subpixel: Subpixel::Unknown,
+                        make: "WaylandCraft".into(),
+                        model: "Virtual".into(),
+                        serial_number: "0".into(),
+                    },
+                )
+            });
+            let (secs, nsec) = get_monotonic();
+            let time = Duration::new(secs, nsec);
+            // ~60 Hz nominal refresh
+            let refresh = Refresh::fixed(Duration::from_nanos(16_666_666));
+            for fb in feedbacks {
+                fb.presented(
+                    output,
+                    time,
+                    refresh,
+                    0,
+                    wp_presentation_feedback::Kind::Vsync,
+                );
+            }
         }
     });
 }
@@ -633,18 +688,45 @@ pub extern "system" fn updateSurfaceData<'l>(
             }
 
             // If not managed by single pixel, try dmabuf
+            let mut is_dmabuf = false;
             if r.not_managed() {
                 r = try_attach_dmabuf(instance, &mut env, &obj, buf, data);
+                is_dmabuf = !r.not_managed();
             }
 
             let _ = r;
 
-            // Done with buffer attachment
-            buf.release();
+            if is_dmabuf {
+                // DMABUF is zero-copy: the client (e.g. CS2) renders directly into
+                // this GPU buffer. Releasing it immediately lets the client draw
+                // over the buffer we are still displaying -> tearing/flicker. Hold
+                // it and release the PREVIOUS one instead (double buffering) — this
+                // is exactly what Hyprland does (it only drops SHM buffers on commit
+                // because those are copied into a texture).
+                let held = data
+                    .data_map
+                    .get_or_insert::<std::cell::RefCell<Option<WlBuffer>>, _>(
+                        || std::cell::RefCell::new(None),
+                    );
+                if let Some(prev) = held.borrow_mut().replace(buf.clone()) {
+                    prev.release();
+                }
+            } else {
+                // SHM / single-pixel: data already copied into a texture, release now.
+                buf.release();
+            }
             attr.buffer = None;
         }
 
         if remove_buf {
+            // Surface unmapped: release any held dmabuf buffer as well.
+            if let Some(held) =
+                data.data_map.get::<std::cell::RefCell<Option<WlBuffer>>>()
+            {
+                if let Some(prev) = held.borrow_mut().take() {
+                    prev.release();
+                }
+            }
             unsafe {
                 env.call_method_unchecked(
                     &obj,
@@ -698,6 +780,191 @@ fn jptr_to_toplevel(ptr: jlong) -> &'static mut ToplevelSurface {
 fn jptr_to_popup(ptr: jlong) -> &'static mut PopupSurface {
     let ptr: *mut PopupSurface = (ptr as usize) as *mut PopupSurface;
     unsafe { &mut *ptr }
+}
+
+fn jptr_to_x11(ptr: jlong) -> &'static mut X11Surface {
+    let ptr: *mut X11Surface = (ptr as usize) as *mut X11Surface;
+    unsafe { &mut *ptr }
+}
+
+#[unsafe(export_name = "Java_dev_evvie_waylandcraft_bridge_WaylandCraftBridge_\
+    x11Toplevels")]
+pub extern "system" fn x11Toplevels<'l>(
+    env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    ptr: jlong,
+) -> jarray {
+    let instance = jptr_to_instance(ptr);
+
+    let handles: Vec<jlong> = std::panic::catch_unwind(
+        std::panic::AssertUnwindSafe(|| {
+            // Only expose mapped X11 windows that already have a wl_surface.
+            let mapped: Vec<X11Surface> = instance
+                .state
+                .x11_windows
+                .iter()
+                .filter(|w| w.alive() && w.is_mapped() && w.wl_surface().is_some())
+                .cloned()
+                .collect();
+            if !instance.state.x11_windows.is_empty() {
+                use std::sync::atomic::{AtomicU32, Ordering};
+                static CNT: AtomicU32 = AtomicU32::new(0);
+                if CNT.fetch_add(1, Ordering::Relaxed) % 30 == 0 {
+                    for w in &instance.state.x11_windows {
+                        crate::xlog(&format!(
+                            "[WLC-XWL] x11win id={:?} alive={} mapped={} surf={} -> exposed={}",
+                            w.window_id(),
+                            w.alive(),
+                            w.is_mapped(),
+                            w.wl_surface().is_some(),
+                            w.alive() && w.is_mapped() && w.wl_surface().is_some()
+                        ));
+                    }
+                }
+            }
+            insert_all(&mut instance.bridge.x11_windows, &mapped);
+            instance
+                .bridge
+                .x11_windows
+                .retain(|w| w.alive() && w.is_mapped());
+            let h = get_all_handles(&mut instance.bridge.x11_windows);
+            if !h.is_empty() {
+                crate::xlog(&format!("[WLC-XWL] x11Toplevels: returning {}", h.len()));
+            }
+            h
+        }),
+    )
+    .unwrap_or_else(|_| {
+        crate::xlog("[WLC-XWL] x11Toplevels PANICKED (caught)");
+        Vec::new()
+    });
+
+    let array = env.new_long_array(handles.len() as jsize).unwrap();
+    env.set_long_array_region(&array, 0, &handles).unwrap();
+    array.into_raw()
+}
+
+#[unsafe(export_name = "Java_dev_evvie_waylandcraft_bridge_WaylandCraftBridge_\
+    x11Surface")]
+pub extern "system" fn x11Surface<'l>(
+    _env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    ptr: jlong,
+    handle: jlong,
+) -> jlong {
+    let instance = jptr_to_instance(ptr);
+    let x11 = jptr_to_x11(handle);
+    match x11.wl_surface() {
+        Some(surface) => {
+            crate::xlog("[WLC-XWL] x11Surface: wl_surface present, inserting handle");
+            insert_get_handle(&mut instance.bridge.surfaces, &surface)
+        }
+        None => {
+            crate::xlog("[WLC-XWL] x11Surface: NO wl_surface (returning 0)");
+            0
+        }
+    }
+}
+
+#[unsafe(export_name = "Java_dev_evvie_waylandcraft_bridge_WaylandCraftBridge_\
+    x11Title")]
+pub extern "system" fn x11Title<'l>(
+    env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    handle: jlong,
+) -> jstring {
+    let x11 = jptr_to_x11(handle);
+    env.new_string(x11.title()).unwrap().into_raw()
+}
+
+#[unsafe(export_name = "Java_dev_evvie_waylandcraft_bridge_WaylandCraftBridge_\
+    x11Geometry")]
+pub extern "system" fn x11Geometry<'l>(
+    env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    handle: jlong,
+) -> jarray {
+    let x11 = jptr_to_x11(handle);
+    let g = x11.geometry();
+    let arr: [jint; 4] = [g.loc.x, g.loc.y, g.size.w, g.size.h];
+    let array = env.new_int_array(4).unwrap();
+    env.set_int_array_region(&array, 0, &arr).unwrap();
+    array.into_raw()
+}
+
+#[unsafe(export_name = "Java_dev_evvie_waylandcraft_bridge_WaylandCraftBridge_\
+    keyboardFocusX11")]
+pub extern "system" fn keyboardFocusX11<'l>(
+    _env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    ptr: jlong,
+    handle: jlong,
+) {
+    // This is called every frame with the currently-focused window. Only do the
+    // (expensive) focus + per-window _NET_WM_STATE_FOCUSED work when the focus
+    // actually CHANGES — otherwise we hammer the X11 connection with property
+    // changes on every window every frame, which makes other apps' input (e.g.
+    // Steam clicks) flaky.
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LAST_FOCUS: AtomicI64 = AtomicI64::new(-1);
+    if LAST_FOCUS.swap(handle, Ordering::Relaxed) == handle {
+        return;
+    }
+    let instance = jptr_to_instance(ptr);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::xlog("[WLC-XWL] keyboardFocusX11: enter");
+        let x11 = jptr_to_x11(handle).clone();
+
+        // Deliver Wayland keyboard focus to the X11 window's wl_surface via the
+        // custom seat (events reach Xwayland, which forwards them to the X11 app).
+        if let Some(surface) = x11.wl_surface() {
+            let client = surface.client();
+            instance.state.data.update_clipboard_client(client);
+            instance.state.seat.keyboard_focus(surface);
+        }
+        crate::xlog("[WLC-XWL] keyboardFocusX11: custom-seat focus done");
+
+        // Set X11 input focus through the smithay seat so the X11 application
+        // (e.g. CS2) considers itself focused and engages relative mouse-look.
+        if let Some(kbd) = instance.state.smithay_seat.get_keyboard() {
+            let serial = SERIAL_COUNTER.next_serial();
+            kbd.set_focus(&mut instance.state, Some(x11.clone()), serial);
+        }
+        crate::xlog("[WLC-XWL] keyboardFocusX11: smithay set_focus done");
+
+        // smithay's KeyboardTarget::enter does set_input_focus + WM_TAKE_FOCUS,
+        // but NOT _NET_WM_STATE_FOCUSED. Hyprland sets it (focusWindow->sendState)
+        // and games/toolkits check it to decide they're the active window before
+        // grabbing the pointer / entering relative mouse-look. Mark only the
+        // focused window as activated, clear it on the rest (skip override-redirect
+        // like Hyprland does).
+        for w in &instance.state.x11_windows {
+            if w.is_override_redirect() {
+                continue;
+            }
+            let _ = w.set_activated(*w == x11);
+        }
+        crate::xlog("[WLC-XWL] keyboardFocusX11: set_activated done");
+    }));
+    if result.is_err() {
+        crate::xlog("[WLC-XWL] keyboardFocusX11 PANICKED (caught)");
+    }
+}
+
+#[unsafe(export_name = "Java_dev_evvie_waylandcraft_bridge_WaylandCraftBridge_\
+    x11Resize")]
+pub extern "system" fn x11Resize<'l>(
+    _env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    handle: jlong,
+    width: jint,
+    height: jint,
+) {
+    let x11 = jptr_to_x11(handle);
+    let mut g = x11.geometry();
+    g.size.w = width;
+    g.size.h = height;
+    let _ = x11.configure(Some(g));
 }
 
 #[unsafe(export_name = "Java_dev_evvie_waylandcraft_bridge_WaylandCraftBridge_\
@@ -986,6 +1253,53 @@ pub extern "system" fn pointerRelMotion<'l>(
     let instance = jptr_to_instance(ptr);
 
     instance.state.seat.pointer_relative_motion(dx, dy);
+}
+
+#[unsafe(export_name = "Java_dev_evvie_waylandcraft_bridge_WaylandCraftBridge_\
+    rawInputStart")]
+pub extern "system" fn rawInputStart<'l>(_env: JNIEnv<'l>, _class: JClass<'l>) {
+    crate::rawinput::start();
+}
+
+#[unsafe(export_name = "Java_dev_evvie_waylandcraft_bridge_WaylandCraftBridge_\
+    rawInputPoll")]
+pub extern "system" fn rawInputPoll<'l>(
+    _env: JNIEnv<'l>,
+    _class: JClass<'l>,
+) -> jlong {
+    crate::rawinput::poll() as jlong
+}
+
+#[unsafe(export_name = "Java_dev_evvie_waylandcraft_bridge_WaylandCraftBridge_\
+    prepareX11Capture")]
+pub extern "system" fn prepareX11Capture<'l>(
+    _env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    ptr: jlong,
+    handle: jlong,
+) {
+    let instance = jptr_to_instance(ptr);
+    let x11 = jptr_to_x11(handle);
+    if x11.is_override_redirect() {
+        return;
+    }
+    let size = instance.state.output.size();
+    // Gap #1: pin the X11 game window to the whole X screen so Xwayland's
+    // pointer-warp-emulator sprite can never leave the window's `drawable` rect.
+    // When it does, Xwayland tears down the emulator+lock and the camera snaps
+    // back ("rubber-band"). A real fullscreen monitor never has this problem.
+    let mut geo = x11.geometry();
+    geo.loc.x = 0;
+    geo.loc.y = 0;
+    geo.size.w = size.w;
+    geo.size.h = size.h;
+    let _ = x11.configure(Some(geo));
+    // NOTE: do NOT seed the pointer at the window center here. Deeper analysis
+    // showed that under Xwayland's pointer-warp emulator the center seed just
+    // *pins the spring-back anchor* to screen center (the camera collapses back
+    // to whatever absolute point we last set) — it makes the symptom worse, not
+    // better. The emulator's per-frame cursor_position_hint stream is internal
+    // to Xwayland and cannot be suppressed from the compositor side.
 }
 
 #[unsafe(export_name = "Java_dev_evvie_waylandcraft_bridge_WaylandCraftBridge_\

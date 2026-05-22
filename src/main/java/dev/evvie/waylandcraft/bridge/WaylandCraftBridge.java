@@ -36,6 +36,7 @@ public class WaylandCraftBridge {
 	public IconSurface dndIcon = null;
 	
 	private LinkedList<WLCToplevel> focusOrder = new LinkedList<WLCToplevel>();
+	private java.util.HashSet<Long> x11Logged = new java.util.HashSet<Long>();
 	
 	private ArrayList<WLCToplevel> newToplevels = new ArrayList<WLCToplevel>();
 	
@@ -83,6 +84,7 @@ public class WaylandCraftBridge {
 		}
 		
 		long handle = init(GLFW.Functions.GetProcAddress, eglDisplay);
+		rawInputStart();
 		return new WaylandCraftBridge(handle);
 	}
 	
@@ -95,9 +97,23 @@ public class WaylandCraftBridge {
 		long surfaceHandle = toplevelSurface(this.instance, handle);
 		WLCSurface surface = getOrCreateSurface(surfaceHandle);
 		toplevel.surface = surface;
-		
+
 		toplevels.add(toplevel);
 		return toplevel;
+	}
+
+	protected WLCX11Window getOrCreateX11Window(long handle) {
+		for(WLCToplevel toplevel : toplevels) {
+			if(toplevel.getHandle() == handle && toplevel instanceof WLCX11Window) return (WLCX11Window) toplevel;
+		}
+		WLCX11Window window = new WLCX11Window(handle);
+
+		long surfaceHandle = x11Surface(this.instance, handle);
+		WLCSurface surface = getOrCreateSurface(surfaceHandle);
+		window.surface = surface;
+
+		toplevels.add(window);
+		return window;
 	}
 	
 	public WLCToplevel[] getNewToplevels() {
@@ -143,14 +159,26 @@ public class WaylandCraftBridge {
 		dmabufs.add(dmabuf);
 	}
 	
-	private void deleteNonExistingToplevels(long[] remainingHandles) {
+	private void deleteNonExistingToplevels(long[] xdgHandles, long[] x11Handles) {
 		ArrayList<WLCToplevel> toplevels_new = new ArrayList<WLCToplevel>();
 		for(WLCToplevel toplevel : this.toplevels) {
-			if(ArrayUtils.contains(remainingHandles, toplevel.getHandle())) {
-				toplevels_new.add(toplevel);
+			if(toplevel instanceof WLCX11Window) {
+				if(ArrayUtils.contains(x11Handles, toplevel.getHandle())) {
+					toplevels_new.add(toplevel);
+				}
+				else {
+					// X11 windows are managed by the built-in xwm; just drop it
+					// (no xdg freeToplevel; the native side prunes its own list).
+					toplevel.takeHandle();
+				}
 			}
 			else {
-				freeToplevel(this.instance, toplevel.takeHandle());
+				if(ArrayUtils.contains(xdgHandles, toplevel.getHandle())) {
+					toplevels_new.add(toplevel);
+				}
+				else {
+					freeToplevel(this.instance, toplevel.takeHandle());
+				}
 			}
 		}
 		this.toplevels = toplevels_new;
@@ -223,9 +251,10 @@ public class WaylandCraftBridge {
 		update(this.instance);
 		profiler.pop();
 		
-		// Find all available toplevels and delete ones that no longer exist
+		// Find all available toplevels (xdg + X11) and delete ones that no longer exist
 		long[] toplevelHandles = toplevels(instance);
-		deleteNonExistingToplevels(toplevelHandles);
+		long[] x11Handles = x11Toplevels(instance);
+		deleteNonExistingToplevels(toplevelHandles, x11Handles);
 		
 		// Find all available popups and delete ones that no longer exist
 		long[] popupHandles = popups(instance);
@@ -273,7 +302,28 @@ public class WaylandCraftBridge {
 			
 			toplevel.fullscreen = ArrayUtils.contains(fullscreened, handle);
 		}
-		
+
+		// Create/update X11 (Xwayland) windows. They reuse the surface-tree
+		// rendering; geometry/title come from the X11-specific JNI.
+		for(long handle : x11Handles) {
+			boolean firstTime = !x11Logged.contains(handle);
+			if(firstTime) WaylandCraft.LOGGER.info("[WLC-X11] new handle {} -> getOrCreate", handle);
+			WLCX11Window window = getOrCreateX11Window(handle);
+			if(firstTime) WaylandCraft.LOGGER.info("[WLC-X11] window created, surface={}", window.getSurfaceTree() != null);
+			WLCSurface root = window.getSurfaceTree();
+			window.lastChild = updateSurfaceTree(root);
+			if(firstTime) WaylandCraft.LOGGER.info("[WLC-X11] updateSurfaceTree OK");
+
+			int[] geo = x11Geometry(handle);
+			window.geometry = new SurfaceGeometry(0, 0, geo[2], geo[3]);
+			window.title = x11Title(handle);
+			window.appID = "xwayland";
+			if(firstTime) {
+				WaylandCraft.LOGGER.info("[WLC-X11] geo/title OK {}x{} title='{}'", geo[2], geo[3], window.title);
+				x11Logged.add(handle);
+			}
+		}
+
 		// Create new popups when necessary
 		// Update surface tree geometry, parent relationships and offsets of all popups
 		for(long handle : popupHandles) {
@@ -452,6 +502,16 @@ public class WaylandCraftBridge {
 	public void sendRelativeMotion(double dx, double dy) {
 		pointerRelMotion(instance, dx, dy);
 	}
+
+	public void startRawInput() {
+		rawInputStart();
+	}
+
+	// Poll accumulated raw mouse delta since last call. dx is in the high 32
+	// bits, dy in the low 32 bits.
+	public long pollRawMotion() {
+		return rawInputPoll();
+	}
 	
 	public void sendMotionOutside() {
 		pointerLeave(instance);
@@ -459,6 +519,14 @@ public class WaylandCraftBridge {
 	
 	public boolean maybeLockPointer(WLCSurface surface) {
 		return maybePointerLock(instance, surface.getHandle());
+	}
+
+	// Pin an X11 game window to the whole output and place the pointer at its
+	// center, so Xwayland's pointer-warp emulator keeps a stable in-bounds sprite
+	// (otherwise it tears down the lock and the camera rubber-bands). Call right
+	// before locking, when capture engages on an X11 window.
+	public void prepareGameCapture(WLCX11Window window) {
+		prepareX11Capture(instance, window.getHandle());
 	}
 	
 	public void unlockPointer() {
@@ -482,9 +550,14 @@ public class WaylandCraftBridge {
 		if(toplevel != null) {
 			handle = toplevel.getHandle();
 		}
-		
-		keyboardFocus(instance, handle);
-		
+
+		if(toplevel instanceof WLCX11Window) {
+			keyboardFocusX11(instance, handle);
+		}
+		else {
+			keyboardFocus(instance, handle);
+		}
+
 		// Make toplevel most recently focused
 		if(toplevel != null) {
 			focusOrder.remove(toplevel);
@@ -532,22 +605,27 @@ public class WaylandCraftBridge {
 	}
 	
 	public void resizeToplevelInteractive(WLCToplevel toplevel, int width, int height) {
+		if(toplevel instanceof WLCX11Window) { x11Resize(toplevel.getHandle(), width, height); return; }
 		toplevelResize(toplevel.getHandle(), width, height, true);
 	}
-	
+
 	public void resizeToplevel(WLCToplevel toplevel, int width, int height) {
+		if(toplevel instanceof WLCX11Window) { x11Resize(toplevel.getHandle(), width, height); return; }
 		toplevelResize(toplevel.getHandle(), width, height, false);
 	}
-	
+
 	public void resizeToplevelOverride(WLCToplevel toplevel, int width, int height) {
+		if(toplevel instanceof WLCX11Window) { x11Resize(toplevel.getHandle(), width, height); return; }
 		toplevelResizeOvr(toplevel.getHandle(), width, height);
 	}
-	
+
 	public void maximizeToplevel(WLCToplevel toplevel) {
+		if(toplevel instanceof WLCX11Window) return; // X11 windows: no xdg maximize
 		toplevelMaximize(instance, toplevel.getHandle());
 	}
-	
+
 	public void fullscreenToplevel(WLCToplevel toplevel) {
+		if(toplevel instanceof WLCX11Window) return; // X11 windows: no xdg fullscreen
 		toplevelFullscreen(instance, toplevel.getHandle());
 	}
 	
@@ -643,6 +721,13 @@ public class WaylandCraftBridge {
 	
 	private static native long[] toplevels(long instance);
 	private static native long toplevelSurface(long instance, long handle);
+
+	// X11 (Xwayland) windows managed by the built-in xwm
+	private static native long[] x11Toplevels(long instance);
+	private static native long x11Surface(long instance, long handle);
+	private static native String x11Title(long handle);
+	private static native int[] x11Geometry(long handle);
+	private static native void x11Resize(long handle, int width, int height);
 	private static native String toplevelTitle(long handle);
 	private static native String toplevelAppID(long handle);
 	// Resize toplevel
@@ -704,8 +789,14 @@ public class WaylandCraftBridge {
 	
 	// Send relative pointer motion to surface with pointer focus
 	private static native void pointerRelMotion(long instance, double dx, double dy);
+
+	// Start the raw evdev mouse reader (background threads). Idempotent.
+	private static native void rawInputStart();
+	// Poll accumulated raw mouse delta since last call: dx in high 32 bits, dy in low 32.
+	private static native long rawInputPoll();
 	
 	private static native boolean maybePointerLock(long instance, long handle);
+	private static native void prepareX11Capture(long instance, long handle);
 	
 	private static native void pointerUnlock(long instance);
 	
@@ -723,6 +814,9 @@ public class WaylandCraftBridge {
 	
 	// Set keyboard focus to a wayland surface. The handle may be 0 to unfocus any surfaces
 	private static native void keyboardFocus(long instance, long surfaceHandle);
+
+	// Set keyboard focus to an X11 (Xwayland) window, also setting X11 input focus
+	private static native void keyboardFocusX11(long instance, long handle);
 	
 	private static native void keyboardActivate(long instance);
 	private static native void keyboardDeactivate(long instance);

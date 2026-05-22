@@ -14,6 +14,7 @@ import com.mojang.blaze3d.platform.InputConstants;
 import dev.evvie.waylandcraft.WindowDisplay.DisplayHitResult;
 import dev.evvie.waylandcraft.bridge.WLCAbstractWindow;
 import dev.evvie.waylandcraft.bridge.WLCAbstractWindow.SurfaceGeometry;
+import dev.evvie.waylandcraft.bridge.WLCX11Window;
 import dev.evvie.waylandcraft.bridge.WLCPopup;
 import dev.evvie.waylandcraft.bridge.WLCSurface;
 import dev.evvie.waylandcraft.bridge.WLCToplevel;
@@ -94,6 +95,7 @@ public class WaylandCraft implements ModInitializer, ClientModInitializer {
 	public KeyboardCaptureMode keyboardCaptureMode = KeyboardCaptureMode.NONE;
 	
 	public PointerCapture pointerCapture = null;
+	private int dbgTurnCounter = 0;
 	
 	public boolean playerUsingWindowItem = false;
 	
@@ -332,10 +334,28 @@ public class WaylandCraft implements ModInitializer, ClientModInitializer {
 		}
 	}
 	
+	// A stable, standard "monitor" resolution for in-world apps/games. Tying the
+	// Wayland output (and thus the Xwayland X screen) to the Minecraft window size
+	// gives games a non-standard, shifting resolution; their cursor-warp/recenter
+	// math then operates on a screen that doesn't match the resolution they picked
+	// (e.g. 1920x1080), which breaks relative mouse-look (the camera rubber-bands).
+	// Real compositors expose a fixed monitor resolution — so do the same here.
+	private static final int GAME_OUTPUT_WIDTH = 1366;
+	private static final int GAME_OUTPUT_HEIGHT = 768;
+
 	private void updateOutputSize(boolean inWMScreen) {
-		int outputWidth = Minecraft.getInstance().getWindow().getWidth();
-		int outputHeight = Minecraft.getInstance().getWindow().getHeight();
-		
+		// In the window-manager screen we want a crisp 1:1 mapping with the MC
+		// window for UI interaction. Everywhere else (in-world, games) we expose a
+		// fixed monitor-like resolution so Xwayland clients get a stable screen.
+		int outputWidth, outputHeight;
+		if(inWMScreen) {
+			outputWidth = Minecraft.getInstance().getWindow().getWidth();
+			outputHeight = Minecraft.getInstance().getWindow().getHeight();
+		} else {
+			outputWidth = GAME_OUTPUT_WIDTH;
+			outputHeight = GAME_OUTPUT_HEIGHT;
+		}
+
 		Size size = bridge.getOutputSize();
 		if(size.width() != outputWidth || size.height() != outputHeight) {
 			bridge.resizeOutput(outputWidth, outputHeight);
@@ -363,6 +383,7 @@ public class WaylandCraft implements ModInitializer, ClientModInitializer {
 	
 	public void disablePointerCapture() {
 		if(pointerCapture == null) return;
+		LOGGER.info("[WLC-DBG] pointerCapture DISABLED");
 		bridge.unlockPointer();
 		pointerCapture = null;
 	}
@@ -377,11 +398,17 @@ public class WaylandCraft implements ModInitializer, ClientModInitializer {
 			}
 			
 			this.cursorShape = bridge.getCursorShape();
-			
-			if(!bridge.maybeLockPointer(pointerCapture.surface)) {
+
+			// Try to (re)engage the client pointer lock every tick. In hard-capture
+			// mode (ALT+Q) keep the capture even before the client has locked, so
+			// games like gamescope don't lose capture during the lock handshake
+			// (and the Minecraft camera stays suppressed). Release happens via
+			// disableKeyboardCapture (ALT+Q again).
+			boolean locked = bridge.maybeLockPointer(pointerCapture.surface);
+			if(!locked && keyboardCaptureMode != KeyboardCaptureMode.HARD_CAPTURE) {
 				disablePointerCapture();
 			}
-			
+
 			return;
 		}
 		
@@ -457,8 +484,32 @@ public class WaylandCraft implements ModInitializer, ClientModInitializer {
 			this.cursorShape = bridge.getCursorShape();
 			bridge.sendMotionRefocus(surface, rel.x, rel.y);
 			
-			if(keyboardCaptureMode != KeyboardCaptureMode.NONE && bridge.maybeLockPointer(surface)) {
-				pointerCapture = new PointerCapture(surface, rel.x, rel.y);
+			if(keyboardCaptureMode != KeyboardCaptureMode.NONE) {
+				// For X11 game windows, pin the window to the full output and center
+				// the pointer BEFORE locking, so Xwayland's warp emulator keeps a
+				// stable in-bounds sprite (otherwise it tears down the lock every
+				// few frames and the camera springs back). Must run before the lock,
+				// which then suppresses absolute motion.
+				WLCAbstractWindow capWindow = hoveredDisplay.target.window;
+				if(capWindow instanceof WLCX11Window) {
+					bridge.prepareGameCapture((WLCX11Window) capWindow);
+				}
+
+				// Engage the client lock if it has one; in hard-capture mode grab
+				// the pointer regardless so the user can ALT+Q while aiming at a
+				// game window and capture immediately (no chicken-and-egg with the
+				// client's lock request).
+				boolean locked = bridge.maybeLockPointer(surface);
+				if(locked || keyboardCaptureMode == KeyboardCaptureMode.HARD_CAPTURE) {
+					pointerCapture = new PointerCapture(surface, rel.x, rel.y);
+					// Discard any raw motion accumulated before capture so the
+					// first frame doesn't apply a stale jump.
+					bridge.pollRawMotion();
+					LOGGER.info("[WLC-DBG] pointerCapture ESTABLISHED (clientLocked={} mode={})", locked, keyboardCaptureMode);
+				}
+				else {
+					LOGGER.info("[WLC-DBG] hovering window, kbMode={} but maybeLockPointer=false -> NOT capturing", keyboardCaptureMode);
+				}
 			}
 		}
 		else {
@@ -526,15 +577,25 @@ public class WaylandCraft implements ModInitializer, ClientModInitializer {
 	 * Returns true when the mouse move has been consumed
 	 */
 	public boolean onMouseTurn(double dx, double dy) {
+		if(dbgTurnCounter++ % 30 == 0) {
+			LOGGER.info("[WLC-DBG] onMouseTurn dx={} dy={} pointerCapture={} kbMode={}",
+				dx, dy, pointerCapture != null, keyboardCaptureMode);
+		}
 		if(pointerCapture == null) return false;
-		
-		bridge.sendRelativeMotion(dx, dy);
-		
-		// Workaround for xwayland-satellite issues, usually shouldn't be done
-		// as it is technically against protocol and so might cause issues but
-		// otherwise relative motion seems to not work.
-//		bridge.sendMotion(pointerCapture.x += dx, pointerCapture.y += dy);
-		
+
+		// The game (CS2) has no independent mouse source (proven: with no motion
+		// sent it doesn't look around), so we MUST forward relative motion. We use
+		// the raw delta read from /dev/input/event6 (the physical mouse only),
+		// which avoids the doubling the host compositor introduces by also reading
+		// the virtual "Mouse passthrough" devices. Limitation: delivery is paced
+		// by Minecraft's frame rate, so low FPS = coarse/jerky look.
+		long raw = bridge.pollRawMotion();
+		double rdx = (double)(int)(raw >> 32);
+		double rdy = (double)(int)(raw & 0xffffffffL);
+		bridge.sendRelativeMotion(rdx, rdy);
+		if(dbgTurnCounter % 30 == 0) {
+			LOGGER.info("[WLC-DBG] raw relMotion dx={} dy={} (glfw dx={} dy={})", rdx, rdy, dx, dy);
+		}
 		return true;
 	}
 	

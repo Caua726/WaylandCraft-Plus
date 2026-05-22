@@ -1,5 +1,5 @@
 use crate::WLCState;
-use crate::utils::{get_time, new_serial, to_fixed2};
+use crate::utils::{get_monotonic_ms, get_monotonic_us, new_serial, to_fixed2};
 use smithay::{
     reexports::{
         wayland_protocols::wp::cursor_shape::v1::server::{
@@ -83,6 +83,9 @@ pub struct WLCPointerLock {
     locked_pointer: ZwpLockedPointerV1,
     surface: WlSurface,
     active: bool, // Activated event sent
+    // Where the client wants the cursor to appear once the lock is released
+    // (surface-local). Set via zwp_locked_pointer.set_cursor_position_hint.
+    cursor_hint: Option<(f64, f64)>,
 }
 
 pub struct WLCKeyboardData {
@@ -218,6 +221,17 @@ impl WLCSeatState {
                 data.focus = None;
                 data.last_enter = None;
                 data.last_motion = None;
+                // The pointer-constraints protocol requires deactivating a lock
+                // when its surface loses pointer focus. Without this the lock
+                // stays active and pointer_motion keeps suppressing motion to
+                // EVERY other window (e.g. you can't interact with anything else
+                // while CS2 is open).
+                if let Some(lock) = &mut data.lock {
+                    if lock.active {
+                        lock.locked_pointer.unlocked();
+                        lock.active = false;
+                    }
+                }
             }
         });
 
@@ -266,11 +280,18 @@ impl WLCSeatState {
 
     // Send motion events
     pub fn pointer_motion(&mut self, x: f64, y: f64) {
-        let time = get_time();
+        let time = get_monotonic_ms();
         let pos: (i32, i32) = to_fixed2(x, y);
         self.for_all_pointers(|pointer, data| {
             // Pointer does not hold focus
             if data.focus.is_none() {
+                return;
+            }
+            // While a pointer lock is active the protocol forbids sending
+            // absolute motion; locked clients (e.g. gamescope) must only
+            // receive relative motion. Sending absolute motion here is what
+            // caused the "warp/spin" feedback with nested game compositors.
+            if data.lock.as_ref().is_some_and(|l| l.active) {
                 return;
             }
             // Pointer location did not change
@@ -286,12 +307,12 @@ impl WLCSeatState {
 
     // Emit relative movement on the surface with active pointer focus
     pub fn pointer_relative_motion(&self, dx: f64, dy: f64) {
-        self.for_all_pointers(|_pointer, data| {
-            if data.focus.is_none() {
+        self.for_all_pointers(|pointer, data| {
+            if data.focus.is_none() || data.relative_pointers.is_empty() {
                 return;
             }
+            let time = get_monotonic_us(); // CLOCK_MONOTONIC µs (Xwayland needs this)
             for relative_pointer in &data.relative_pointers {
-                let time = (get_time() as u64) * 1000; // ms to µs
                 relative_pointer.relative_motion(
                     (time >> 32) as u32,        // utime_hi
                     (time & 0xffffffff) as u32, // utime_lo
@@ -301,6 +322,12 @@ impl WLCSeatState {
                     dy,                         // dy_unaccel
                 );
             }
+            // CRITICAL: Xwayland accumulates relative motion into a pending event
+            // and only applies it on the following wl_pointer.frame. Without this
+            // frame the relative deltas pile up unprocessed (camera frozen) until
+            // a button press triggers a frame and dumps them at once (the "jump on
+            // click"). Hyprland sends a pointer frame after every relative motion.
+            self.pointer_frame(pointer);
         });
     }
 
@@ -311,7 +338,7 @@ impl WLCSeatState {
                 return;
             }
 
-            pointer.button(serial, get_time(), button, state);
+            pointer.button(serial, get_monotonic_ms(), button, state);
             self.pointer_frame(pointer);
         });
         serial
@@ -320,7 +347,7 @@ impl WLCSeatState {
     pub fn pointer_axis(&self, axis: Axis, value: f64) {
         self.for_all_pointers(|pointer, data| {
             if data.focus.is_some() {
-                pointer.axis(get_time(), axis, value);
+                pointer.axis(get_monotonic_ms(), axis, value);
                 self.pointer_frame(pointer);
             }
         });
@@ -465,17 +492,27 @@ impl WLCSeatState {
         let serial = new_serial();
         self.for_all_keyboards(|keyboard, data| {
             if data.focus.is_some() {
-                keyboard.key(serial, get_time(), key - 8, state);
+                keyboard.key(serial, get_monotonic_ms(), key - 8, state);
                 self.send_modifiers(keyboard, serial);
             }
         });
     }
 
     pub fn pointer_unlock(&self) {
-        self.for_all_pointers(|_pointer, data| {
+        self.for_all_pointers(|pointer, data| {
             if let Some(lock) = &mut data.lock {
                 if lock.active {
                     lock.locked_pointer.unlocked();
+                    // Place the cursor where the client asked it to appear after
+                    // the lock ends (Hyprland warps to this hint), so a game's
+                    // menu/cursor shows up in the right spot instead of stale.
+                    if let (Some((hx, hy)), true) =
+                        (lock.cursor_hint, data.focus.as_ref() == Some(&lock.surface))
+                    {
+                        pointer.motion(get_monotonic_ms(), hx, hy);
+                        self.pointer_frame(pointer);
+                        data.last_motion = Some(to_fixed2(hx, hy));
+                    }
                 }
                 lock.active = false;
             }
@@ -491,6 +528,7 @@ impl WLCSeatState {
                         if !lock.active {
                             lock.locked_pointer.locked();
                             lock.active = true;
+                            eprintln!("[WLC-DBG] pointer_lock: ACTIVATED (sent locked() to client)");
                         }
                         locked = true;
                     } else if lock.active {
@@ -766,6 +804,10 @@ impl Dispatch<ZwpRelativePointerManagerV1, ()> for WLCState {
 
                 with_pointer_data(&pointer, |data| {
                     data.relative_pointers.push(relative_pointer);
+                    eprintln!(
+                        "[WLC-DBG] GetRelativePointer: client wants relative motion (relptrs now={})",
+                        data.relative_pointers.len()
+                    );
                 });
             }
             _ => unreachable!(),
@@ -858,6 +900,7 @@ impl Dispatch<ZwpPointerConstraintsV1, ()> for WLCState {
                 pointer,
                 ..
             } => {
+                eprintln!("[WLC-DBG] LockPointer: client requested pointer lock on a surface");
                 if has_existing_constraint(state, &pointer, &surface) {
                     resource.post_error(
                         zwp_constraints::Error::AlreadyConstrained,
@@ -873,6 +916,7 @@ impl Dispatch<ZwpPointerConstraintsV1, ()> for WLCState {
                         locked_pointer: lock_resource,
                         surface: surface.clone(),
                         active: false,
+                        cursor_hint: None,
                     });
                 });
             }
@@ -907,13 +951,22 @@ impl Dispatch<ZwpLockedPointerV1, WlPointer> for WLCState {
         _client: &Client,
         _resource: &ZwpLockedPointerV1,
         request: zwp_locked::Request,
-        _data: &WlPointer,
+        data: &WlPointer,
         _disp: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
             zwp_locked::Request::Destroy => {}
-            zwp_locked::Request::SetCursorPositionHint { .. } => {}
+            zwp_locked::Request::SetCursorPositionHint { surface_x, surface_y } => {
+                // Remember where the client wants the cursor when the lock ends,
+                // so the pointer is placed correctly on unlock (e.g. CS2 opening a
+                // menu). Hyprland warps the cursor to this hint.
+                with_pointer_data(data, |pdata| {
+                    if let Some(lock) = &mut pdata.lock {
+                        lock.cursor_hint = Some((surface_x, surface_y));
+                    }
+                });
+            }
             zwp_locked::Request::SetRegion { .. } => {}
             _ => unreachable!(),
         }
